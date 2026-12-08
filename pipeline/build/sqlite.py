@@ -1492,8 +1492,10 @@ CREATE TABLE product_durations (
 -- extended-release product, kept apart from its effect envelope above. One row per
 -- release input: `fraction` of the dose, `lag_min` before it starts, and `kind`
 -- 'first_order' (absorbed like the parent's immediate-release tablet; `tmax_min`
--- the plasma Tmax that input reaches alone, NULL for the parent's own) or
--- 'zero_order' (constant rate across `duration_min`). The app sums the inputs on
+-- the plasma Tmax that input reaches alone, NULL for the parent's own; or
+-- `absorption_half_life_min` instead, for an input that enters more slowly than
+-- the parent is cleared, where a Tmax cannot name the rate) or 'zero_order'
+-- (constant rate across `duration_min`). The app sums the inputs on
 -- the parent's elimination half-life for every body-load figure of the dose. Read
 -- by SubstanceStore.productRelease(forProduct:) keyed on `product_normalized`.
 CREATE TABLE product_release (
@@ -1506,6 +1508,7 @@ CREATE TABLE product_release (
     lag_min            REAL NOT NULL DEFAULT 0,
     tmax_min           REAL,
     duration_min       REAL,
+    absorption_half_life_min REAL,
     PRIMARY KEY (product_normalized, input_index)
 );
 
@@ -12659,7 +12662,7 @@ class Build:
             stats["inserted"] += 1
         return stats
 
-    LOCALIZED_NAME_LANGS = ("es", "fr", "ko", "pt-BR", "ru", "zh-Hans", "zh-Hant")
+    LOCALIZED_NAME_LANGS = ("es", "fr", "ko", "pt-BR", "ru", "tr", "zh-Hans", "zh-Hant")
 
     def populate_localized_names(self) -> dict[str, int]:
         """Fill `localized_names` from curated JSON.
@@ -12698,7 +12701,9 @@ class Build:
                 name = entry.get(lang)
                 if not name:
                     continue
-                key = normalise(name)
+                # "İ" lowercases to "i" plus a combining dot, which a typed "i"
+                # would not match.
+                key = normalise(name).replace("i\u0307", "i")
                 owner = self.substance_ids.get(key)
                 if owner is not None and owner != sid:
                     raise SystemExit(
@@ -14086,8 +14091,9 @@ class Build:
         two bead populations hours apart) rather than one absorption rate.
 
         Same keying and coverage discipline as build_product_durations(). A product
-        whose fractions do not sum to 1 (within 0.01), or an input lacking the field
-        its kind needs, is a curation error and fails the build."""
+        whose fractions do not sum to 1 (within 0.01), an input lacking the field
+        its kind needs, or an `absorption_half_life_min` on anything but a
+        first-order input without a Tmax, is a curation error and fails the build."""
         inserted, missing_parent = 0, []
         for row in collision_registry.product_release_registry():
             parent, product = row["parent"], row["product"]
@@ -14112,10 +14118,22 @@ class Build:
                         f"product-release.json: {product} input {index} is zero_order "
                         "without duration_min"
                     )
+                absorption_half_life = item.get("absorption_half_life_min")
+                if absorption_half_life is not None and (
+                    kind != "first_order"
+                    or item.get("tmax_min") is not None
+                    or absorption_half_life <= 0
+                ):
+                    raise ValueError(
+                        f"product-release.json: {product} input {index} gives "
+                        "absorption_half_life_min, which needs a first_order input with "
+                        "no tmax_min and a positive value"
+                    )
                 self.cur.execute(
                     "INSERT OR REPLACE INTO product_release (product_normalized, input_index, "
-                    "product, substance_id, fraction, kind, lag_min, tmax_min, duration_min) "
-                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    "product, substance_id, fraction, kind, lag_min, tmax_min, duration_min, "
+                    "absorption_half_life_min) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (
                         product.lower().strip(),
                         index,
@@ -14126,6 +14144,7 @@ class Build:
                         item.get("lag_min") or 0,
                         item.get("tmax_min"),
                         item.get("duration_min"),
+                        absorption_half_life,
                     ),
                 )
             inserted += 1
